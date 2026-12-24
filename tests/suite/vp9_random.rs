@@ -158,8 +158,11 @@ impl Video {
         if profile >= 2 {
             color.write(random.below(2), 1);
         }
-        color.write(2, 3);
-        color.write(random.below(2), 1);
+        // In the simplest profile, frames without references always have this color space and range.
+        // The others have to be the same, because newer versions of FFmpeg convert the samples if
+        // the colors change.
+        color.write(1, 3);
+        color.write(0, 1);
         if profile % 2 == 1 {
             // Always 4:4:4, because 4:2:2 and 4:4:0 do not allow all block sizes.
             color.write(0, 2);
@@ -483,22 +486,22 @@ pub fn video(seed: u64) -> Vec<u8> {
 #[test]
 fn random_streams() {
     let expected = [
-        0xa4da_2ef8_daac_b557,
-        0x990b_23f9_bf64_5c9e,
-        0x7557_6d45_892d_8498,
-        0x0848_cd55_29a8_a032,
-        0xa260_c6ad_b649_878a,
-        0x9c84_2621_c8be_7c54,
-        0xccff_1de7_fb3b_110b,
-        0x4c7a_0ba2_d213_b99e,
-        0x4bfb_dec0_d514_a65f,
-        0xd1aa_88fa_ba68_401d,
-        0x79b6_5082_ea25_fc7c,
-        0xf4c3_acb3_2fb1_8c2e,
-        0x577c_6067_2d01_9b22,
-        0xaa7e_c01e_b44d_ec86,
-        0x16e7_c1a3_0b9a_7037,
-        0xa5d0_57d7_791a_38a9,
+        0xdd1c_8b01_c202_e553,
+        0x3557_40cf_e35f_b83d,
+        0x4112_a453_0d4e_bfa9,
+        0x9864_9ee6_611d_44ad,
+        0x6ed2_4fef_2907_7c8e,
+        0x126b_9b97_3607_e0c1,
+        0x568e_1afc_3ac2_3418,
+        0xb7e1_e644_2d2a_9421,
+        0x932d_c9ba_13e0_97a0,
+        0xef0f_269a_1e58_1437,
+        0xa220_dd29_6963_6f61,
+        0x5b40_84b0_6b5d_9e2e,
+        0x84c5_5e62_d277_c6e6,
+        0xc56c_694f_72e7_f579,
+        0x8ae0_6ce8_6c7f_af3c,
+        0x752f_fcd6_f020_2a77,
     ];
     for (seed, expected) in expected.into_iter().enumerate() {
         let frames = decode(&video(seed as u64)).unwrap();

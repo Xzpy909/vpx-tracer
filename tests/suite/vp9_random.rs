@@ -515,7 +515,7 @@ fn random_streams_are_like_libvpx() {
         let video = video(seed);
         std::fs::write(&path, &video).unwrap();
         // Frames keep their own sizes.
-        let output = ["-fps_mode", "passthrough", "-autoscale", "0", "-f", "rawvideo", "-"];
+        let output = ["-fps_mode", "passthrough", "-noautoscale", "-f", "rawvideo", "-"];
         let expected = ffmpeg(&[&["-c:v", "libvpx-vp9", "-i", &path][..], &output].concat());
         let frames = decode(&video).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         assert_same(&format!("seed {seed}"), &frames, &expected);

@@ -1,0 +1,22 @@
+[package]
+name = "vpx-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A VP8 and VP9 video decoder in pure Rust, with no dependencies and no unsafe code."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/vpx-tracer"
+keywords = ["vp8", "vp9", "webm", "video", "decoder"]
+categories = ["multimedia::video"]
+exclude = [".github", "assets", "CLAUDE.md"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# The decoders are far too slow without optimization to run the tests in a plain debug build.
+[profile.dev]
+opt-level = 2
+
+[profile.test]
+opt-level = 2

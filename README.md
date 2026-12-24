@@ -7,4 +7,5 @@
 
 # vpx-tracer
 
-A VP9 video library in Rust. It is at the very start: there is no code here yet.
+A VP8 and VP9 video decoder in pure Rust, with no dependencies and no unsafe code. It is in
+development, and does not decode anything yet.

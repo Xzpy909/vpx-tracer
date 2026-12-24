@@ -204,21 +204,20 @@ impl<'a> ModeReader<'a> {
             (reference, read_motion(bits, reference, around, is_reversed, &limits, motion))
         };
         let mut top = Neighbour { reference, ..Default::default() };
-        let left;
-        match &prediction {
+        let left = match &prediction {
             Prediction::Moved(motion) => {
                 top.motion = *motion;
                 top.side = [*motion; 4];
-                left = top;
+                top
             }
             Prediction::Split(motion, _) => {
                 top.is_split = true;
                 top.motion = motion[15];
                 top.side = [12, 13, 14, 15].map(|i: usize| motion[i]);
-                left = Neighbour { side: [3, 7, 11, 15].map(|i: usize| motion[i]), ..top };
+                Neighbour { side: [3, 7, 11, 15].map(|i: usize| motion[i]), ..top }
             }
-            _ => left = top,
-        }
+            _ => top,
+        };
         self.left = left;
         self.top_left = std::mem::replace(&mut self.top[mb_x], top);
         (reference, prediction)

@@ -9,17 +9,21 @@ pub(crate) struct BoolReader<'a> {
     range: u32,
     /// How many bits of `value` are left below the eight in use. Negative when it needs more.
     bits: i32,
-    overrun: bool,
+    /// How many bytes were read after the end of the data.
+    missing: u32,
 }
 
 impl<'a> BoolReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        BoolReader { data, value: 0, range: 254, bits: -8, overrun: false }
+        BoolReader { data, value: 0, range: 254, bits: -8, missing: 0 }
     }
 
-    /// Whether more was read than the data has. What was read after its end is meaningless.
+    /// Whether much more was read than the data has.
+    ///
+    /// There are zeros after the end. Some encoders count on that and leave out the last bytes, so
+    /// a few missing ones are fine.
     pub fn is_overrun(&self) -> bool {
-        self.overrun
+        self.missing > 8
     }
 
     #[cold]
@@ -37,7 +41,7 @@ impl<'a> BoolReader<'a> {
                     byte
                 }
                 None => {
-                    self.overrun = true;
+                    self.missing = self.missing.saturating_add(1);
                     0
                 }
             };
@@ -124,7 +128,9 @@ mod tests {
     fn end_of_the_data() {
         let mut bits = BoolReader::new(&[0xff; 3]);
         assert!((0..16).all(|_| bits.read_flag()));
+        bits.read_number(32);
         assert!(!bits.is_overrun());
+        bits.read_number(32);
         bits.read_number(32);
         assert!(bits.is_overrun());
     }

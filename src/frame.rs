@@ -93,6 +93,10 @@ impl fmt::Debug for Frame {
 }
 
 impl Frame {
+    pub(crate) fn new(picture: Arc<Picture>) -> Self {
+        Frame { picture }
+    }
+
     /// The width in samples of the first plane.
     pub fn width(&self) -> usize {
         self.picture.format.width
@@ -199,7 +203,7 @@ mod tests {
         };
         let planes = [8, 4, 4]
             .map(|stride| Samples { data: (0..stride * 4).collect(), stride: stride.into() });
-        let frame = Frame { picture: Arc::new(Picture { format, planes }) };
+        let frame = Frame::new(Arc::new(Picture { format, planes }));
         let rows: Vec<Vec<_>> = frame.planes().map(|plane| plane.rows().collect()).collect();
         assert_eq!(rows[0], [&[0, 1, 2, 3, 4], &[8, 9, 10, 11, 12], &[16, 17, 18, 19, 20]]);
         assert_eq!(rows[1], [&[0, 1, 2], &[4, 5, 6]]);

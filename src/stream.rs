@@ -6,7 +6,7 @@ use crate::error::{DecodeError, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
-    /// VP8
+    /// For [`vp8::Decoder`](crate::vp8::Decoder).
     Vp8,
     /// VP9
     Vp9,

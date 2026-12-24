@@ -1,5 +1,6 @@
 //! Decoded frames.
 
+use crate::vp9;
 use std::fmt;
 use std::sync::Arc;
 
@@ -76,9 +77,20 @@ pub(crate) struct Picture {
 }
 
 /// A decoded frame of a video.
+///
+/// With several threads, a VP9 frame can still be in the works. Its size and the other facts are
+/// known from the start, and looking at the samples waits until they are finished.
 #[derive(Clone)]
 pub struct Frame {
-    pub(crate) picture: Arc<Picture>,
+    format: Format,
+    samples: FrameSamples,
+}
+
+/// Where the samples of a frame are
+#[derive(Clone)]
+enum FrameSamples {
+    Finished(Arc<Picture>),
+    Vp9(Arc<vp9::Picture>),
 }
 
 impl fmt::Debug for Frame {
@@ -94,47 +106,57 @@ impl fmt::Debug for Frame {
 
 impl Frame {
     pub(crate) fn new(picture: Arc<Picture>) -> Self {
-        Frame { picture }
+        Frame { format: picture.format, samples: FrameSamples::Finished(picture) }
+    }
+
+    pub(crate) fn from_vp9(picture: Arc<vp9::Picture>) -> Self {
+        let format = picture.color.format(&picture.size);
+        Frame { format, samples: FrameSamples::Vp9(picture) }
     }
 
     /// The width in samples of the first plane.
     pub fn width(&self) -> usize {
-        self.picture.format.width
+        self.format.width
     }
 
     /// The height in samples of the first plane.
     pub fn height(&self) -> usize {
-        self.picture.format.height
+        self.format.height
     }
 
     /// The number of bits per sample: 8, 10 or 12.
     pub fn bit_depth(&self) -> u8 {
-        self.picture.format.bit_depth
+        self.format.bit_depth
     }
 
     /// How large the color planes are.
     pub fn layout(&self) -> ChromaLayout {
-        self.picture.format.layout
+        self.format.layout
     }
 
     /// How to turn samples into colors.
     pub fn color_space(&self) -> ColorSpace {
-        self.picture.format.color_space
+        self.format.color_space
     }
 
     /// Whether the samples use all values, and not only those from 16 to 235 or 240. (With more
     /// than 8 bits, these limits are larger too.)
     pub fn full_range(&self) -> bool {
-        self.picture.format.full_range
+        self.format.full_range
     }
 
     /// The planes: Y, U and V.
     pub fn planes(&self) -> impl ExactSizeIterator<Item = Plane<'_>> {
-        let format = self.picture.format;
-        self.picture.planes.iter().enumerate().map(move |(i, samples)| {
-            let (shift_x, shift_y) = if i > 0 { format.layout.shifts() } else { (0, 0) };
+        let format = self.format;
+        (0..3).map(move |index| {
+            let (shift_x, shift_y) = if index > 0 { format.layout.shifts() } else { (0, 0) };
             Plane {
-                samples,
+                samples: match &self.samples {
+                    FrameSamples::Finished(picture) => {
+                        PlaneSamples::Finished(&picture.planes[index])
+                    }
+                    FrameSamples::Vp9(picture) => PlaneSamples::Vp9(picture, index),
+                },
                 width: format.width.div_ceil(1 << shift_x),
                 height: format.height.div_ceil(1 << shift_y),
             }
@@ -145,9 +167,17 @@ impl Frame {
 /// One color component of a frame.
 #[derive(Clone, Copy)]
 pub struct Plane<'a> {
-    samples: &'a Samples,
+    samples: PlaneSamples<'a>,
     width: usize,
     height: usize,
+}
+
+/// Where the samples of a plane are
+#[derive(Clone, Copy)]
+enum PlaneSamples<'a> {
+    Finished(&'a Samples),
+    /// With the number of the plane
+    Vp9(&'a vp9::Picture, usize),
 }
 
 impl fmt::Debug for Plane<'_> {
@@ -176,14 +206,17 @@ impl<'a> Plane<'a> {
         (0..self.height).map(move |y| plane.row(y))
     }
 
-    /// One row. The first one has the number 0.
+    /// One row. The first one has the number 0. If it is still in the works, this waits for it.
     ///
     /// # Panics
     ///
     /// If there are not that many rows.
     pub fn row(&self, y: usize) -> &'a [u16] {
         assert!(y < self.height, "the plane has only {} rows", self.height);
-        &self.samples.data[y * self.samples.stride..][..self.width]
+        match self.samples {
+            PlaneSamples::Finished(samples) => &samples.data[y * samples.stride..][..self.width],
+            PlaneSamples::Vp9(picture, plane) => picture.row(plane, y, self.width),
+        }
     }
 }
 

@@ -4,69 +4,13 @@
 //! hardly ever use: motion far outside of the frame, every mode next to every other one, all
 //! versions, and unusual reference frames.
 
-use crate::videos::{assert_same, checksum, ffmpeg, raw_samples, to_ivf, Random};
+use crate::videos::{assert_same, checksum, ffmpeg, raw_samples, to_ivf, BoolWriter, Random};
 use crate::vp8::decode;
 
 #[path = "../../src/vp8/tables.rs"]
 #[allow(dead_code)]
 mod tables;
 use tables::COEFFICIENT_UPDATES;
-
-/// Writes bits for the arithmetic decoder.
-struct BoolWriter {
-    bytes: Vec<u8>,
-    low: u64,
-    range: u64,
-    /// How many bits of `low` are above the eight in use.
-    bits: u32,
-}
-
-impl BoolWriter {
-    fn new() -> Self {
-        BoolWriter { bytes: Vec::new(), low: 0, range: 255, bits: 0 }
-    }
-
-    fn write(&mut self, bit: bool, probability: u8) {
-        let split = 1 + (((self.range - 1) * u64::from(probability)) >> 8);
-        if bit {
-            self.low += split;
-            self.range -= split;
-        } else {
-            self.range = split;
-        }
-        while self.range < 128 {
-            self.range *= 2;
-            self.low *= 2;
-            self.bits += 1;
-            if self.bits == 8 {
-                self.bits = 0;
-                if self.low >> 16 & 1 == 1 {
-                    // Carry over to the bytes before.
-                    for byte in self.bytes.iter_mut().rev() {
-                        *byte = byte.wrapping_add(1);
-                        if *byte != 0 {
-                            break;
-                        }
-                    }
-                }
-                self.bytes.push((self.low >> 8) as u8);
-                self.low &= 0xff;
-            }
-        }
-    }
-
-    fn write_number(&mut self, value: usize, bits: u32) {
-        for i in (0..bits).rev() {
-            self.write(value >> i & 1 == 1, 128);
-        }
-    }
-
-    /// The bytes so far. The decoder reads the rest from whatever comes after them.
-    fn finish(mut self) -> Vec<u8> {
-        self.write_number(0, 16);
-        self.bytes
-    }
-}
 
 /// Writes a number with its sign after a set flag, or only the flag.
 fn write_optional(bits: &mut BoolWriter, random: &mut Random, length: u32) {

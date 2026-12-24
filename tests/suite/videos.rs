@@ -60,6 +60,62 @@ impl Random {
     }
 }
 
+/// Writes bits for the arithmetic decoder.
+pub struct BoolWriter {
+    bytes: Vec<u8>,
+    low: u64,
+    range: u64,
+    /// How many bits of `low` are above the eight in use.
+    bits: u32,
+}
+
+impl BoolWriter {
+    pub fn new() -> Self {
+        BoolWriter { bytes: Vec::new(), low: 0, range: 255, bits: 0 }
+    }
+
+    pub fn write(&mut self, bit: bool, probability: u8) {
+        let split = 1 + (((self.range - 1) * u64::from(probability)) >> 8);
+        if bit {
+            self.low += split;
+            self.range -= split;
+        } else {
+            self.range = split;
+        }
+        while self.range < 128 {
+            self.range *= 2;
+            self.low *= 2;
+            self.bits += 1;
+            if self.bits == 8 {
+                self.bits = 0;
+                if self.low >> 16 & 1 == 1 {
+                    // Carry over to the bytes before.
+                    for byte in self.bytes.iter_mut().rev() {
+                        *byte = byte.wrapping_add(1);
+                        if *byte != 0 {
+                            break;
+                        }
+                    }
+                }
+                self.bytes.push((self.low >> 8) as u8);
+                self.low &= 0xff;
+            }
+        }
+    }
+
+    pub fn write_number(&mut self, value: usize, bits: u32) {
+        for i in (0..bits).rev() {
+            self.write(value >> i & 1 == 1, 128);
+        }
+    }
+
+    /// The bytes so far. The decoder reads the rest from whatever comes after them.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.write_number(0, 16);
+        self.bytes
+    }
+}
+
 /// Runs FFmpeg and gives what it writes.
 pub fn ffmpeg(arguments: &[&str]) -> Vec<u8> {
     let mut command = Command::new("ffmpeg");
@@ -78,4 +134,45 @@ pub fn assert_same(name: &str, frames: &[Frame], expected: &[u8]) {
         rest = &rest[samples.len()..];
     }
     assert!(rest.is_empty(), "{name}: some frames are missing");
+}
+
+/// The MD5 checksum, in hexadecimal digits.
+pub fn md5(data: &[u8]) -> String {
+    const SHIFTS: [[u32; 4]; 4] =
+        [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&(8 * data.len() as u64).to_le_bytes());
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for block in message.chunks_exact(64) {
+        let [mut a, mut b, mut c, mut d] = state;
+        for i in 0..64 {
+            let (mix, word) = match i / 16 {
+                0 => (b & c | !b & d, i),
+                1 => (d & b | !d & c, 5 * i + 1),
+                2 => (b ^ c ^ d, 3 * i + 5),
+                _ => (c ^ (b | !d), 7 * i),
+            };
+            let word = &block[word % 16 * 4..][..4];
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let constant = (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
+            let sum = a.wrapping_add(mix).wrapping_add(constant).wrapping_add(word);
+            (a, d, c) = (d, c, b);
+            b = b.wrapping_add(sum.rotate_left(SHIFTS[i / 16][i % 4]));
+        }
+        for (state, value) in state.iter_mut().zip([a, b, c, d]) {
+            *state = state.wrapping_add(value);
+        }
+    }
+    state.iter().flat_map(|word| word.to_le_bytes()).map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn md5_is_right() {
+    assert_eq!(md5(b""), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(md5(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+    assert_eq!(md5(&b"1234567890".repeat(8)), "57edf4a22be3c955ac49da2e2107b67a");
 }

@@ -3,7 +3,7 @@
 //! These tests need an `ffmpeg` that has libvpx, or the official test vectors:
 //! `cargo test -- --ignored`.
 
-use crate::videos::{assert_same, ffmpeg, raw_samples};
+use crate::videos::{assert_same, ffmpeg, md5, raw_samples};
 use crate::vp8::decode;
 
 const SOURCES: [(&str, &str); 3] = [
@@ -79,45 +79,4 @@ fn test_vectors() {
     }
     assert!(count > 0, "there are no test vectors");
     println!("{count} test vectors match");
-}
-
-/// The MD5 checksum, in hexadecimal digits.
-fn md5(data: &[u8]) -> String {
-    const SHIFTS: [[u32; 4]; 4] =
-        [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
-    let mut message = data.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&(8 * data.len() as u64).to_le_bytes());
-    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in message.chunks_exact(64) {
-        let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
-            let (mix, word) = match i / 16 {
-                0 => (b & c | !b & d, i),
-                1 => (d & b | !d & c, 5 * i + 1),
-                2 => (b ^ c ^ d, 3 * i + 5),
-                _ => (c ^ (b | !d), 7 * i),
-            };
-            let word = &block[word % 16 * 4..][..4];
-            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-            let constant = (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
-            let sum = a.wrapping_add(mix).wrapping_add(constant).wrapping_add(word);
-            (a, d, c) = (d, c, b);
-            b = b.wrapping_add(sum.rotate_left(SHIFTS[i / 16][i % 4]));
-        }
-        for (state, value) in state.iter_mut().zip([a, b, c, d]) {
-            *state = state.wrapping_add(value);
-        }
-    }
-    state.iter().flat_map(|word| word.to_le_bytes()).map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[test]
-fn md5_is_right() {
-    assert_eq!(md5(b""), "d41d8cd98f00b204e9800998ecf8427e");
-    assert_eq!(md5(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
-    assert_eq!(md5(&b"1234567890".repeat(8)), "57edf4a22be3c955ac49da2e2107b67a");
 }

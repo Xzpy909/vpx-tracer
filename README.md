@@ -11,7 +11,7 @@ A VP8 and VP9 video decoder in pure Rust, with no dependencies and no unsafe cod
 
 ## Status
 
-In development. VP8 works, and VP9 comes next.
+In development. VP8 and VP9 both work.
 
 ### VP8
 
@@ -26,12 +26,25 @@ use. Damaged files give errors, and never a panic.
 Key frames can ask the player to show the video larger. The decoder ignores that and gives the frames
 as they are.
 
+### VP9
+
+- All four profiles: 8, 10 or 12 bits, with 4:2:0, 4:2:2, 4:4:0 and 4:4:4
+- Everything in the format, also tiles, segments, lossless blocks, and reference frames of other
+  sizes
+- Several threads
+
+Every pixel is the same as with libvpx in its 315 test videos for VP9, in 90 more that were encoded
+for this project, and in 900 streams with random contents. Damaged files give errors, and never a
+panic.
+
+If a packet has the same frame in several sizes, you get the last one, which is the largest.
+
 ## Use
 
 ```rust
-use vpx_tracer::{vp8, StreamReader};
+use vpx_tracer::{vp9, StreamReader};
 
-let mut decoder = vp8::Decoder::new();
+let mut decoder = vp9::Decoder::new(); // Or `vp8::Decoder`
 for packet in StreamReader::new(&file)? {
     for frame in decoder.decode(packet?)? {
         for plane in frame.planes() {
@@ -49,6 +62,19 @@ demuxer gives the packets.
 After an error, go on with the next packet. Frames that need the damaged one give errors too, but
 from the next key frame on everything is fine again.
 
+### Threads
+
+VP9 uses one thread per CPU core by default, and `vp9::Decoder::set_threads` changes that. The result
+does not depend on it. Use 1 if your program already decodes several files at once.
+
+With several threads, `decode` can return frames whose samples are still in the works. Looking at a
+row waits for it. It is fastest to decode about 8 packets ahead before you look at the first frame,
+because then the threads always have enough to do. The example `vpxdec` does this.
+
+VP8 runs on one thread for now.
+
+### Example
+
 This example writes the frames of a video as raw samples, one plane after the other. Without an
 output, it measures the time:
 
@@ -58,8 +84,14 @@ cargo run --release --example vpxdec -- input.ivf output.yuv
 
 ## Speed
 
-VP8 runs on one thread for now. On a cloud server, it decodes about 160 frames per second at
-1920x1080. libvpx, which has a lot of hand-written assembly, gets about 290 there.
+Decoding 1920x1080 videos on a cloud server with 4 cores, in frames per second:
+
+| Video | 1 thread | 4 threads | libvpx, 1 thread | libvpx, 4 threads |
+| --- | ---: | ---: | ---: | ---: |
+| VP8 | 160 | | 290 | |
+| VP9 | 61 | 190 | 201 | 345 |
+
+libvpx has a lot of hand-written assembly.
 
 ## Tests
 
@@ -67,17 +99,19 @@ VP8 runs on one thread for now. On a cloud server, it decodes about 160 frames p
 
 `cargo test -- --ignored --skip test_vectors` encodes more videos and compares every pixel with
 libvpx. It needs an `ffmpeg` with libvpx. `test_vectors` checks the official test videos, which have
-to be downloaded first. `tests/suite/vp8_reference.rs` tells how.
+to be downloaded first. `tests/suite/vp8_reference.rs` and `tests/suite/vp9_reference.rs` tell how.
 
 ## Origin
 
 VP8 is defined by [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386) and by libvpx, its reference
-implementation. The code here is original, and libvpx's source was the guide for the details.
-It shares some code with
+implementation. VP9 is defined by the
+[VP9 Bitstream & Decoding Process Specification](https://www.webmproject.org/vp9/). The code here is
+original, and libvpx's source was the guide for the details of VP8. The VP8 decoder shares some code with
 [webp-tracer](https://github.com/Xzpy909/webp-tracer), as lossy WebP images are VP8 key frames.
 
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option. The values of the constant tables in
-`src/vp8/tables.rs` are taken from libvpx, whose notice is in [LICENSE-LIBVPX](LICENSE-LIBVPX).
+`src/vp8/tables.rs` are taken from libvpx, and those in `src/vp9/tables` are the ones of the VP9
+specification, which libvpx has too. Its notice is in [LICENSE-LIBVPX](LICENSE-LIBVPX).

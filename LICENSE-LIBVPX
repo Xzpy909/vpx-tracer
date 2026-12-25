@@ -1,5 +1,6 @@
 The constant tables in src/vp8/tables.rs have their values taken from libvpx
-(https://chromium.googlesource.com/webm/libvpx). libvpx has this license:
+(https://chromium.googlesource.com/webm/libvpx). Those in src/vp9/tables are from the VP9
+specification, and libvpx has the same ones. libvpx has this license:
 
 Copyright (c) 2010, The WebM Project authors. All rights reserved.
 

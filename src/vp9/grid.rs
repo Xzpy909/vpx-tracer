@@ -46,6 +46,13 @@ impl<T: Copy> Grid<T> {
         Grid { data, stride: columns.len(), first_row: rows.start, first_column: columns.start }
     }
 
+    /// Makes an array for the same part of the frame from other values.
+    pub fn with_data<U>(&self, data: Vec<U>) -> Grid<U> {
+        debug_assert_eq!(data.len(), self.data.len());
+        let &Grid { stride, first_row, first_column, .. } = self;
+        Grid { data, stride, first_row, first_column }
+    }
+
     pub fn into_data(self) -> Vec<T> {
         self.data
     }

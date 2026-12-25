@@ -53,19 +53,23 @@ impl BlockSize {
         })
     }
 
+    #[inline]
     pub fn width_log2(self) -> usize {
         [2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6][self as usize]
     }
 
+    #[inline]
     pub fn height_log2(self) -> usize {
         [2, 3, 2, 3, 4, 3, 4, 5, 4, 5, 6, 5, 6][self as usize]
     }
 
     /// The width in units of 8 samples. Smaller blocks take a whole one.
+    #[inline]
     pub fn width8(self) -> usize {
         1 << (self.width_log2().max(3) - 3)
     }
 
+    #[inline]
     pub fn height8(self) -> usize {
         1 << (self.height_log2().max(3) - 3)
     }
@@ -81,6 +85,7 @@ impl BlockSize {
     }
 
     /// The transforms in the color planes, which are `1 << shift` times smaller than luma.
+    #[inline]
     pub fn uv_tx_size(self, luma: TxSize, (shift_x, shift_y): (usize, usize)) -> TxSize {
         if self.is_small() {
             return TxSize::T4x4;
@@ -103,6 +108,7 @@ pub(crate) enum TxSize {
 
 impl TxSize {
     /// The largest size whose side is not longer than `1 << log2`.
+    #[inline]
     pub fn from_log2(log2: usize) -> Self {
         match log2 {
             0..=2 => TxSize::T4x4,

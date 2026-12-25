@@ -4,10 +4,12 @@
 #[derive(Clone)]
 pub(crate) struct BoolReader<'a> {
     data: &'a [u8],
+    /// The next bits. The highest eight are in use. Those that are not known yet are zero, or
+    /// already the right ones.
     value: u64,
     /// The size of the current interval, minus one.
     range: u32,
-    /// How many bits of `value` are left below the eight in use. Negative when it needs more.
+    /// How many bits of `value` are known below the eight in use. Negative when it needs more.
     bits: i32,
     /// How many bytes were read after the end of the data.
     missing: u32,
@@ -26,14 +28,18 @@ impl<'a> BoolReader<'a> {
         self.missing > 8
     }
 
+    /// Reads more of the data. This works on a copy, so that the compiler can keep the original in
+    /// registers.
     #[cold]
     #[inline(never)]
-    fn load(&mut self) {
-        if let Some((bytes, rest)) = self.data.split_first_chunk::<8>() {
-            // Seven of the eight bytes fit.
-            self.value = self.value << 56 | u64::from_be_bytes(*bytes) >> 8;
+    fn loaded(mut self) -> Self {
+        let known = self.bits + 8;
+        if let Some(bytes) = self.data.first_chunk::<8>() {
+            // At least seven of the eight bytes fit. The next call reads the last one again, which
+            // changes nothing, because its first bits are already in the right place.
+            self.value |= u64::from_be_bytes(*bytes) >> known;
             self.bits += 56;
-            self.data = &self.data[self.data.len() - rest.len() - 1..];
+            self.data = &self.data[7..];
         } else {
             let byte = match self.data.split_first() {
                 Some((&byte, rest)) => {
@@ -45,29 +51,38 @@ impl<'a> BoolReader<'a> {
                     0
                 }
             };
-            self.value = self.value << 8 | u64::from(byte);
+            self.value |= u64::from(byte) << (56 - known);
             self.bits += 8;
         }
+        self
+    }
+
+    /// Brings an interval back to a size of at least 128.
+    #[inline(always)]
+    fn grow(&mut self, size: u32) {
+        // The size is between 1 and 255. The added bit tells the compiler that this is not zero.
+        let shift = (size << 1 | 1).leading_zeros() - 23;
+        self.range = (size << shift) - 1;
+        self.value <<= shift;
+        self.bits -= shift as i32;
     }
 
     /// Reads a bit that is zero with a probability of `probability / 256`.
     #[inline(always)]
     pub fn read(&mut self, probability: u8) -> bool {
         if self.bits < 0 {
-            self.load();
+            *self = self.clone().loaded();
         }
-        let split = (self.range * u32::from(probability)) >> 8;
-        let bit = (self.value >> self.bits) as u32 > split;
+        let split = ((self.range * u32::from(probability)) >> 8) + 1;
+        let start = u64::from(split) << 56;
+        let bit = self.value >= start;
         let size = if bit {
-            self.value -= u64::from(split + 1) << self.bits;
-            self.range - split
+            self.value -= start;
+            self.range + 1 - split
         } else {
-            split + 1
+            split
         };
-        // Bring the interval back to at least 128.
-        let shift = (size as u8).leading_zeros();
-        self.range = (size << shift) - 1;
-        self.bits -= shift as i32;
+        self.grow(size);
         bit
     }
 
@@ -75,17 +90,14 @@ impl<'a> BoolReader<'a> {
     #[inline(always)]
     pub fn read_sign(&mut self, value: i32) -> i32 {
         if self.bits < 0 {
-            self.load();
+            *self = self.clone().loaded();
         }
         // No branches, as nothing can guess where they would go.
-        let split = self.range >> 1;
-        let bit = u32::from((self.value >> self.bits) as u32 > split);
-        let mask = bit.wrapping_neg();
-        self.value -= u64::from((split + 1) & mask) << self.bits;
-        let size = split + 1 - (mask & (2 * split + 1 - self.range));
-        let shift = u32::from(size < 128);
-        self.range = (size << shift) - 1;
-        self.bits -= shift as i32;
+        let split = (self.range >> 1) + 1;
+        let start = u64::from(split) << 56;
+        let mask = u32::from(self.value >= start).wrapping_neg();
+        self.value -= start & (mask as i32 as i64 as u64);
+        self.grow(split - (mask & (2 * split - 1 - self.range)));
         (value ^ mask as i32) - mask as i32
     }
 
@@ -126,7 +138,7 @@ mod tests {
 
     #[test]
     fn end_of_the_data() {
-        let mut bits = BoolReader::new(&[0xff; 3]);
+        let mut bits = BoolReader::new(&[0xfe, 0xff, 0xff]);
         assert!((0..16).all(|_| bits.read_flag()));
         bits.read_number(32);
         assert!(!bits.is_overrun());

@@ -20,7 +20,7 @@ use super::tables::{intra_frame, quantizer};
 use super::transform::TxType;
 use crate::bool_reader::BoolReader;
 use crate::error::{DecodeError, Result};
-use coefficients::Settings;
+use coefficients::{Settings, Sizes};
 pub(crate) use plan::{Plan, PlannedBlock, PlannedTransform};
 use std::ops::Range;
 
@@ -84,6 +84,7 @@ struct Tile<'a> {
     above: &'a mut Above,
     left: Left,
     plan: Plan,
+    coefficient_sizes: Sizes,
 }
 
 /// A block while it is read.
@@ -163,6 +164,7 @@ pub(crate) fn decode_tiles(
                 above: &mut above,
                 left: Left::default(),
                 plan: Plan::default(),
+                coefficient_sizes: [0; 1024],
             };
             tile.decode(rows.clone(), queue)?;
         }
@@ -374,6 +376,7 @@ impl Tile<'_> {
                             set,
                             counts,
                             context,
+                            &mut self.coefficient_sizes,
                             &mut self.plan.coefficients,
                         );
                         // Nothing behind the edge of the frame has coefficients.

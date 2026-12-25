@@ -222,7 +222,7 @@ impl Decoder {
             segmentation: header.segmentation.clone(),
             segments: decoded.segments.map(Arc::new).or(previous_segments),
             color: header.color,
-            last_frame: blocks.clone(),
+            last_frame: blocks,
             last_size: header.size,
             was_key_frame: header.is_key,
             was_shown: header.show_frame,
@@ -234,8 +234,13 @@ impl Decoder {
         }
         let is_shown = header.show_frame;
         let scales = scales.map(|scale| scale.unwrap_or(Scale::NONE));
-        let drawing = Drawing::new(header, references, scales, blocks, picture.clone(), queue);
-        drawing.start(decoded.plans, &self.pool);
+        if picture.has_bytes() {
+            Drawing::<u8>::new(header, references, scales, picture.clone(), queue)
+                .start(decoded.plans, &self.pool);
+        } else {
+            Drawing::<u16>::new(header, references, scales, picture.clone(), queue)
+                .start(decoded.plans, &self.pool);
+        }
         Ok(is_shown.then_some(picture))
     }
 

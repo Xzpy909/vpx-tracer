@@ -1,6 +1,7 @@
 //! Prediction from the samples above and to the left.
 
 use crate::vp9::block::mode;
+use crate::vp9::sample::Sample;
 
 /// The largest width and height of a transform.
 const MAX_SIZE: usize = 32;
@@ -22,6 +23,14 @@ pub(crate) struct IntraPredictor {
 #[inline(always)]
 fn average(a: u16, b: u16) -> u16 {
     (a + b + 1) >> 1
+}
+
+/// Fills a row.
+#[inline(always)]
+fn copy<S: Sample>(row: &mut [S], values: &[u16]) {
+    for (sample, &value) in row.iter_mut().zip(values) {
+        *sample = S::new(value);
+    }
 }
 
 /// The average of three samples. The one in the middle counts twice.
@@ -52,28 +61,28 @@ impl IntraPredictor {
     }
 
     /// Fills the rows of `output` that belong to the area.
-    pub fn predict(&self, mode: u8, output: &mut [u16], stride: usize) {
+    pub fn predict<S: Sample>(&self, mode: u8, output: &mut [S], stride: usize) {
         match self.size {
-            4 => self.predict_size::<4>(mode, output, stride),
-            8 => self.predict_size::<8>(mode, output, stride),
-            16 => self.predict_size::<16>(mode, output, stride),
-            _ => self.predict_size::<MAX_SIZE>(mode, output, stride),
+            4 => self.predict_size::<S, 4>(mode, output, stride),
+            8 => self.predict_size::<S, 8>(mode, output, stride),
+            16 => self.predict_size::<S, 16>(mode, output, stride),
+            _ => self.predict_size::<S, MAX_SIZE>(mode, output, stride),
         }
     }
 
-    fn predict_size<const N: usize>(&self, mode: u8, output: &mut [u16], stride: usize) {
+    fn predict_size<S: Sample, const N: usize>(&self, mode: u8, output: &mut [S], stride: usize) {
         let above = &self.above[..2 * N];
         let left = &self.left[..N];
         let rows = output.chunks_mut(stride).take(N).map(|row| &mut row[..N]);
         match mode {
-            mode::V => rows.for_each(|row| row.copy_from_slice(&above[..N])),
-            mode::H => rows.zip(left).for_each(|(row, &left)| row.fill(left)),
+            mode::V => rows.for_each(|row| copy(row, &above[..N])),
+            mode::H => rows.zip(left).for_each(|(row, &left)| row.fill(S::new(left))),
             mode::TM => {
                 let max = (1 << self.bit_depth) - 1;
                 for (y, row) in rows.enumerate() {
                     let change = left[y] as i16 - self.corner as i16;
                     for (sample, &above) in row.iter_mut().zip(above) {
-                        *sample = (above as i16 + change).clamp(0, max) as u16;
+                        *sample = S::new((above as i16 + change).clamp(0, max) as u16);
                     }
                 }
             }
@@ -82,7 +91,7 @@ impl IntraPredictor {
                 for (value, samples) in line.iter_mut().zip(above.windows(3)) {
                     *value = smooth(samples[0], samples[1], samples[2]);
                 }
-                rows.enumerate().for_each(|(y, row)| row.copy_from_slice(&line[y..y + N]));
+                rows.enumerate().for_each(|(y, row)| copy(row, &line[y..y + N]));
             }
             mode::D63 => {
                 let mut lines = [[0; 2 * MAX_SIZE]; 2];
@@ -90,8 +99,7 @@ impl IntraPredictor {
                     lines[0][i] = average(samples[0], samples[1]);
                     lines[1][i] = smooth(samples[0], samples[1], samples[2]);
                 }
-                rows.enumerate()
-                    .for_each(|(y, row)| row.copy_from_slice(&lines[y % 2][y / 2..][..N]));
+                rows.enumerate().for_each(|(y, row)| copy(row, &lines[y % 2][y / 2..][..N]));
             }
             mode::D207 => {
                 // Averages of two and of three samples take turns, down to the last sample.
@@ -101,7 +109,7 @@ impl IntraPredictor {
                     values[0] = average(at(i), at(i + 1));
                     values[1] = smooth(at(i), at(i + 1), at(i + 2));
                 }
-                rows.enumerate().for_each(|(y, row)| row.copy_from_slice(&line[2 * y..2 * y + N]));
+                rows.enumerate().for_each(|(y, row)| copy(row, &line[2 * y..2 * y + N]));
             }
             mode::D117 | mode::D135 | mode::D153 => {
                 // All samples from the bottom left to the top right
@@ -121,8 +129,7 @@ impl IntraPredictor {
                 }
                 match mode {
                     mode::D135 => {
-                        rows.enumerate()
-                            .for_each(|(y, row)| row.copy_from_slice(&smoothed[N - y..][..N]));
+                        rows.enumerate().for_each(|(y, row)| copy(row, &smoothed[N - y..][..N]));
                     }
                     mode::D117 => {
                         // Two rows further down, everything moves by one sample. Those that come
@@ -136,7 +143,7 @@ impl IntraPredictor {
                         lines[0][half..half + N].copy_from_slice(&averages[N..2 * N]);
                         lines[1][half..half + N].copy_from_slice(&smoothed[N..2 * N]);
                         rows.enumerate().for_each(|(y, row)| {
-                            row.copy_from_slice(&lines[y % 2][half - y / 2..][..N]);
+                            copy(row, &lines[y % 2][half - y / 2..][..N]);
                         });
                     }
                     _ => {
@@ -148,14 +155,14 @@ impl IntraPredictor {
                         }
                         line[2 * N..3 * N - 2].copy_from_slice(&smoothed[N + 1..2 * N - 1]);
                         rows.enumerate().for_each(|(y, row)| {
-                            row.copy_from_slice(&line[2 * (N - 1 - y)..][..N]);
+                            copy(row, &line[2 * (N - 1 - y)..][..N]);
                         });
                     }
                 }
             }
             _ => {
                 let value = self.average_around(&above[..N], left);
-                rows.for_each(|row| row.fill(value));
+                rows.for_each(|row| row.fill(S::new(value)));
             }
         }
     }
@@ -258,7 +265,7 @@ mod tests {
             [(false, false, 128), (true, false, 10), (false, true, 21), (true, true, 16)]
         {
             (predictor.have_above, predictor.have_left) = (above, left);
-            let mut output = [0; 16];
+            let mut output = [0u16; 16];
             predictor.predict(mode::DC, &mut output, 4);
             assert_eq!(output, [expected; 16]);
         }

@@ -5,6 +5,7 @@
 //! number of rounds, so that the compiler can use vector instructions.
 
 use super::block::TxSize;
+use super::sample::Sample;
 use super::transpose;
 
 /// The transform type of a block. The default is the discrete cosine transform (DCT) in both
@@ -64,7 +65,7 @@ trait Number: Copy + Default {
     /// Divides by `1 << 14` and rounds.
     fn round(value: Self::Wide) -> Self;
     /// Adds a result of the second pass to a sample. The result is divided by `1 << shift`.
-    fn add_to(self, sample: u16, shift: u32, max: u16) -> u16;
+    fn add_to<S: Sample>(self, sample: S, shift: u32, max: u16) -> S;
 }
 
 macro_rules! number {
@@ -116,10 +117,11 @@ macro_rules! number {
             }
 
             #[inline(always)]
-            fn add_to(self, sample: u16, shift: u32, max: u16) -> u16 {
+            fn add_to<S: Sample>(self, sample: S, shift: u32, max: u16) -> S {
                 // Shifting twice avoids an overflow when rounding.
                 let value = if shift > 0 { ((self >> (shift - 1)) + 1) >> 1 } else { self };
-                value.wrapping_add(sample as $narrow).clamp(0, max as $narrow) as u16
+                let sum = value.wrapping_add(sample.get() as $narrow);
+                S::new(sum.clamp(0, max as $narrow) as u16)
             }
         }
     };
@@ -141,7 +143,7 @@ pub(crate) struct Transform {
 
 impl Transform {
     /// Adds the transformed coefficients to the samples in `output`, and clears them.
-    pub fn add(&self, coefficients: &mut Coefficients, output: &mut [u16], stride: usize) {
+    pub fn add<S: Sample>(&self, coefficients: &mut Coefficients, output: &mut [S], stride: usize) {
         let Coefficients { values, between, between_wide } = coefficients;
         let is_constant = self.columns == 1 && self.rows == 1;
         if is_constant && self.kind == TxType::Dct && !self.lossless {
@@ -152,9 +154,9 @@ impl Transform {
                 self.add_constant(constant(value), output, stride);
             }
         } else if self.bit_depth == 8 && !self.lossless {
-            self.add_all::<i16>(&mut values[..], &mut between[..], output, stride);
+            self.add_all::<i16, S>(&mut values[..], &mut between[..], output, stride);
         } else {
-            self.add_all::<i32>(&mut values[..], &mut between_wide[..], output, stride);
+            self.add_all::<i32, S>(&mut values[..], &mut between_wide[..], output, stride);
         }
     }
 
@@ -167,7 +169,7 @@ impl Transform {
         }
     }
 
-    fn add_constant<T: Number>(&self, value: T, output: &mut [u16], stride: usize) {
+    fn add_constant<T: Number, S: Sample>(&self, value: T, output: &mut [S], stride: usize) {
         let (shift, max) = (self.shift(), (1 << self.bit_depth) - 1);
         let side = self.size.side();
         for row in output.chunks_mut(stride).take(side) {
@@ -177,26 +179,26 @@ impl Transform {
         }
     }
 
-    fn add_all<T: Number>(
+    fn add_all<T: Number, S: Sample>(
         &self,
         values: &mut [i32],
         between: &mut [T],
-        output: &mut [u16],
+        output: &mut [S],
         stride: usize,
     ) {
         match self.size {
-            TxSize::T4x4 => self.add_size::<T, 4, 4>(values, between, output, stride),
-            TxSize::T8x8 => self.add_size::<T, 8, 8>(values, between, output, stride),
-            TxSize::T16x16 => self.add_size::<T, 16, 8>(values, between, output, stride),
-            TxSize::T32x32 => self.add_size::<T, 32, 8>(values, between, output, stride),
+            TxSize::T4x4 => self.add_size::<T, S, 4, 4>(values, between, output, stride),
+            TxSize::T8x8 => self.add_size::<T, S, 8, 8>(values, between, output, stride),
+            TxSize::T16x16 => self.add_size::<T, S, 16, 8>(values, between, output, stride),
+            TxSize::T32x32 => self.add_size::<T, S, 32, 8>(values, between, output, stride),
         }
     }
 
-    fn add_size<T: Number, const N: usize, const L: usize>(
+    fn add_size<T: Number, S: Sample, const N: usize, const L: usize>(
         &self,
         input: &mut [i32],
         between: &mut [T],
-        output: &mut [u16],
+        output: &mut [S],
         stride: usize,
     ) {
         let (columns, rows) = match self.kind {
@@ -764,7 +766,7 @@ mod tests {
         for size in [TxSize::T4x4, TxSize::T8x8, TxSize::T16x16, TxSize::T32x32] {
             for bit_depth in [8, 12] {
                 let mut coefficients = Coefficients::default();
-                let mut output = [vec![100; 1024], vec![100; 1024]];
+                let mut output = [vec![100u16; 1024], vec![100; 1024]];
                 for (output, rows) in output.iter_mut().zip([1, 2]) {
                     coefficients.values[0] = 777;
                     let kind = TxType::Dct;

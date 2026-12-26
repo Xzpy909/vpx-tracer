@@ -1,36 +1,40 @@
 //! Predicting blocks and adding what the transforms give.
 
-use super::{Drawing, Part};
+use super::{Drawing, Part, Scratch};
 use crate::vp9::block::{BlockInfo, Mv, TxSize, NONE};
+use crate::vp9::filter::Edges;
 use crate::vp9::grid::Grid;
 use crate::vp9::predict::inter::{
     mix, plane_mv, predict, Buffers, Motion, Placement, Source, MAX_SIZE,
 };
 use crate::vp9::predict::intra::IntraPredictor;
+use crate::vp9::sample::Sample;
 use crate::vp9::tile::{Plan, PlannedBlock, PlannedTransform, SUPERBLOCK};
 use crate::vp9::transform::{Coefficients, Transform};
 
 /// Space for predictions from other frames
-pub(super) struct Predictions {
-    buffers: Buffers,
+pub(crate) struct Predictions<S> {
+    buffers: Buffers<S>,
     /// The second prediction of a block, until it is mixed with the first
-    second: Vec<u16>,
+    second: Vec<S>,
 }
 
-impl Default for Predictions {
+impl<S: Sample> Default for Predictions<S> {
     fn default() -> Self {
-        Predictions { buffers: Buffers::default(), second: vec![0; MAX_SIZE * MAX_SIZE] }
+        Predictions { buffers: Buffers::default(), second: vec![S::default(); MAX_SIZE * MAX_SIZE] }
     }
 }
 
 /// Makes the samples of a row of superblocks, before the loop filter.
-pub(super) struct Painter<'a> {
-    drawing: &'a Drawing,
+pub(super) struct Painter<'a, S> {
+    drawing: &'a Drawing<S>,
     /// The number of the row
     index: usize,
-    planes: &'a mut [Grid<u16>],
-    predictions: &'a mut Predictions,
+    planes: &'a mut [Grid<S>],
+    predictions: &'a mut Predictions<S>,
     coefficients: &'a mut Coefficients,
+    /// Notes about the blocks for the loop filter
+    edges: &'a mut Grid<Edges>,
     /// How much of the line above the row is there, in units of 8 luma samples.
     known_above: usize,
 }
@@ -42,15 +46,15 @@ fn take<'a, T>(list: &mut &'a [T], count: usize) -> &'a [T] {
     first
 }
 
-impl<'a> Painter<'a> {
+impl<'a, S: Sample> Painter<'a, S> {
     pub fn new(
-        drawing: &'a Drawing,
+        drawing: &'a Drawing<S>,
         index: usize,
-        planes: &'a mut [Grid<u16>],
-        predictions: &'a mut Predictions,
-        coefficients: &'a mut Coefficients,
+        planes: &'a mut [Grid<S>],
+        Scratch { edges, bytes, words, coefficients }: &'a mut Scratch,
     ) -> Self {
-        Painter { drawing, index, planes, predictions, coefficients, known_above: 0 }
+        let predictions = S::choose(bytes, words);
+        Painter { drawing, index, planes, predictions, coefficients, edges, known_above: 0 }
     }
 
     /// Makes the blocks of a tile.
@@ -64,6 +68,7 @@ impl<'a> Painter<'a> {
                 self.finish_superblock(superblock, plan);
                 superblock += SUPERBLOCK;
             }
+            self.note_edges(block);
             let is_inter = block.info.is_inter();
             if is_inter {
                 self.predict_inter(block);
@@ -82,6 +87,17 @@ impl<'a> Painter<'a> {
         }
         if !plan.columns.is_empty() {
             self.finish_superblock(superblock, plan);
+        }
+    }
+
+    fn note_edges(&mut self, block: &PlannedBlock) {
+        let Drawing { filter, header, .. } = self.drawing;
+        if filter.is_used() {
+            let edges = filter.edges(&block.info, header.color.layout.shifts());
+            let (row, column) = (usize::from(block.row), usize::from(block.column));
+            let end_row = (row + block.info.size.height8()).min(header.size.rows);
+            let end_column = (column + block.info.size.width8()).min(header.size.columns);
+            self.edges.fill(row..end_row, column..end_column, edges);
         }
     }
 
@@ -153,8 +169,10 @@ impl<'a> Painter<'a> {
         let edge = predictor.above_mut();
         if have_above {
             let line = samples.row(y - 1, x..x + count);
-            edge[..count].copy_from_slice(line);
-            edge[count..].fill(line[count - 1]);
+            for (value, &sample) in edge.iter_mut().zip(line) {
+                *value = sample.get();
+            }
+            edge[count..].fill(line[count - 1].get());
         } else {
             edge.fill(base - 1);
         }
@@ -163,7 +181,7 @@ impl<'a> Painter<'a> {
             let count = size.min(end_y - y);
             let column = samples.tail(y, x - 1).iter().step_by(samples.stride());
             for (value, &sample) in edge[..count].iter_mut().zip(column) {
-                *value = sample;
+                *value = sample.get();
             }
             let last = edge[count - 1];
             edge[count..].fill(last);
@@ -171,7 +189,7 @@ impl<'a> Painter<'a> {
             edge.fill(base + 1);
         }
         predictor.corner = match (have_above, have_left) {
-            (true, true) => samples[(y - 1, x - 1)],
+            (true, true) => samples[(y - 1, x - 1)].get(),
             (true, false) => base + 1,
             _ => base - 1,
         };

@@ -56,6 +56,9 @@ for packet in StreamReader::new(&file)? {
 }
 ```
 
+For VP9 videos with 8 bits, `plane.row_8(y)` gives a row as `u8`. This is a little faster,
+because it is what the decoder uses itself, and `rows` has to make a copy.
+
 `StreamReader` reads IVF files, and `StreamReader::codec` tells which format they hold. For WebM, a
 demuxer gives the packets.
 
@@ -89,9 +92,16 @@ Decoding 1920x1080 videos on a cloud server with 4 cores, in frames per second:
 | Video | 1 thread | 4 threads | libvpx, 1 thread | libvpx, 4 threads |
 | --- | ---: | ---: | ---: | ---: |
 | VP8 | 160 | | 290 | |
-| VP9 | 61 | 190 | 201 | 345 |
+| VP9 | 84 | 184 | 197 | 369 |
 
 libvpx has a lot of hand-written assembly.
+
+If your program only has to run on newer processors, let the compiler use their instructions. With
+AVX2, one thread is about 8 to 15 % faster for VP9:
+
+```
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+```
 
 ## Tests
 

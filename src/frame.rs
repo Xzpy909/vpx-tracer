@@ -218,6 +218,23 @@ impl<'a> Plane<'a> {
             PlaneSamples::Vp9(picture, plane) => picture.row(plane, y, self.width),
         }
     }
+
+    /// The same as [`row`](Self::row), but with one byte for each sample. This is a little
+    /// faster, because `row` has to make a copy. It only works for VP9 videos with 8 bits per
+    /// sample, and gives `None` for all others.
+    ///
+    /// # Panics
+    ///
+    /// If there are not that many rows.
+    pub fn row_8(&self, y: usize) -> Option<&'a [u8]> {
+        assert!(y < self.height, "the plane has only {} rows", self.height);
+        match self.samples {
+            PlaneSamples::Vp9(picture, plane) if picture.has_bytes() => {
+                Some(picture.row_8(plane, y, self.width))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

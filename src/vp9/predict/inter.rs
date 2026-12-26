@@ -1,12 +1,18 @@
 //! Prediction from other frames: fetching samples and interpolating between them.
 
 use crate::vp9::block::Mv;
+use crate::vp9::grid::Grid;
 use crate::vp9::header::FrameSize;
 use crate::vp9::picture::Picture;
+use crate::vp9::sample::Sample;
 use crate::vp9::tables::filters::SUBPEL_FILTERS;
 
 /// The largest width and height of a block.
 pub(crate) const MAX_SIZE: usize = 64;
+
+/// How many lines a block needs at most. Scaled ones need up to twice as many samples in each
+/// direction.
+const MAX_LINES: usize = 2 * MAX_SIZE + 9;
 
 /// How much larger a reference frame is than the current one, in units of 1/16384.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,64 +88,75 @@ impl<'a> Source<'a> {
         Source { picture, plane, shift_y: shifts.1, width, height }
     }
 
-    /// Gives samples of a rectangle and the distance between its rows. This needs a copy if the
-    /// rows are not all in one band, and behind the edges of the plane, where its outermost samples
-    /// are repeated.
-    pub fn fetch(
+    /// Gives the lines of a rectangle. Behind the edges of the plane, its outermost samples are
+    /// repeated. Only this needs copies, which go to `buffer`.
+    fn lines<'b, S: Sample>(
         &self,
-        (row, rows): (isize, usize),
+        first_row: isize,
         (column, columns): (isize, usize),
-        buffer: &'a mut [u16],
-    ) -> (&'a [u16], usize) {
+        mut buffer: &'b mut [S],
+        lines: &mut [&'b [S]],
+    ) where
+        'a: 'b,
+    {
         let last_row = self.height as isize - 1;
-        let is_inside = row >= 0 && row + rows as isize - 1 <= last_row;
-        let has_columns = column >= 0 && column as usize + columns <= self.width;
-        let clamp = |row: isize| row.clamp(0, last_row) as usize;
-        let band_of = |row: usize| self.picture.band_of(row, self.shift_y);
-        let mut band = band_of(clamp(row));
-        let mut samples = &self.picture.band(band)[self.plane];
-        if is_inside && has_columns && band_of(clamp(row + rows as isize - 1)) == band {
-            return (samples.tail(row as usize, column as usize), samples.stride());
-        }
+        let is_inside = column >= 0 && column as usize + columns <= self.width;
         let last = self.width as isize - 1;
-        // How many samples lie before, in and behind the plane
+        // How many samples lie before and behind the plane
         let before = (-column).clamp(0, columns as isize) as usize;
         let behind = (column + columns as isize - 1 - last).clamp(0, columns as isize) as usize;
-        for (i, output) in buffer.chunks_exact_mut(columns).take(rows).enumerate() {
-            let row = clamp(row + i as isize);
-            if band_of(row) != band {
-                band = band_of(row);
-                samples = &self.picture.band(band)[self.plane];
+        let mut band = usize::MAX;
+        let mut samples: &'a [Grid<S>] = &[];
+        for (line, row) in lines.iter_mut().zip(first_row..) {
+            let row = row.clamp(0, last_row) as usize;
+            // The lines can belong to several bands.
+            let new_band = self.picture.band_of(row, self.shift_y);
+            if new_band != band {
+                band = new_band;
+                samples = self.picture.band(band);
             }
-            if has_columns {
+            let samples = &samples[self.plane];
+            if is_inside {
                 let start = column as usize;
-                output.copy_from_slice(samples.row(row, start..start + columns));
+                *line = samples.row(row, start..start + columns);
                 continue;
             }
+            let (copy, rest) = buffer.split_at_mut(columns);
+            buffer = rest;
             let row = samples.row(row, 0..self.width);
-            output[..before].fill(row[0]);
+            copy[..before].fill(row[0]);
             if before + behind < columns {
                 let start = (column + before as isize) as usize;
                 let count = columns - before - behind;
-                output[before..before + count].copy_from_slice(&row[start..start + count]);
+                copy[before..before + count].copy_from_slice(&row[start..start + count]);
             }
-            output[columns - behind..].fill(row[last as usize]);
+            copy[columns - behind..].fill(row[last as usize]);
+            *line = copy;
         }
-        (buffer, columns)
+        // The samples are often not in the cache. A short loop that only reads some of each line lets
+        // the processor fetch many of them at once, instead of one after the other.
+        let mut touched = 0;
+        for line in lines.iter() {
+            if let [first, .., last] = line {
+                touched ^= first.get() ^ line[line.len() / 2].get() ^ last.get();
+            }
+        }
+        std::hint::black_box(touched);
     }
 }
 
 /// Space for intermediate results
-pub(crate) struct Buffers {
-    fetched: Vec<u16>,
-    filtered: Vec<u16>,
+pub(crate) struct Buffers<S> {
+    fetched: Vec<S>,
+    filtered: Vec<S>,
 }
 
-impl Default for Buffers {
+impl<S: Sample> Default for Buffers<S> {
     fn default() -> Self {
-        // Scaled blocks need up to twice as many samples in each direction.
-        let side = 2 * MAX_SIZE + 9;
-        Buffers { fetched: vec![0; side * side], filtered: vec![0; side * MAX_SIZE] }
+        Buffers {
+            fetched: vec![S::default(); MAX_LINES * MAX_LINES],
+            filtered: vec![S::default(); MAX_LINES * MAX_SIZE],
+        }
     }
 }
 
@@ -188,12 +205,76 @@ pub(crate) struct Placement<'a> {
 }
 
 /// Predicts a block from a plane of another frame.
-pub(crate) fn predict(
+pub(crate) fn predict<S: Sample>(
     source: &Source,
     motion: &Motion,
     bit_depth: u8,
-    buffers: &mut Buffers,
-    output: &mut [u16],
+    buffers: &mut Buffers<S>,
+    output: &mut [S],
+    stride: usize,
+) {
+    if motion.scale != Scale::NONE {
+        return predict_scaled(source, motion, bit_depth, buffers, output, stride);
+    }
+    // Making a list for many lines would take longer than predicting a small block.
+    match motion.height {
+        4 => predict_with::<S, 11>(source, motion, bit_depth, buffers, output, stride),
+        8 => predict_with::<S, 15>(source, motion, bit_depth, buffers, output, stride),
+        16 => predict_with::<S, 23>(source, motion, bit_depth, buffers, output, stride),
+        32 => predict_with::<S, 39>(source, motion, bit_depth, buffers, output, stride),
+        _ => predict_with::<S, 71>(source, motion, bit_depth, buffers, output, stride),
+    }
+}
+
+/// Predicts a block from a frame of the same size. `LINES` is the height of the block, plus 7.
+fn predict_with<S: Sample, const LINES: usize>(
+    source: &Source,
+    motion: &Motion,
+    bit_depth: u8,
+    Buffers { fetched, filtered }: &mut Buffers<S>,
+    output: &mut [S],
+    stride: usize,
+) {
+    let (width, height) = (motion.width, motion.height);
+    let x = Position::new(motion.column, motion.mv.1, motion.shifts.0, motion.scale.x);
+    let y = Position::new(motion.row, motion.mv.0, motion.shifts.1, motion.scale.y);
+    let (phase_x, phase_y) = (x.offset() as usize, y.offset() as usize);
+    let filters = &SUBPEL_FILTERS[usize::from(motion.filter)];
+    let filter_x = Filter { taps: &filters[phase_x], bit_depth };
+    let filter_y = Filter { taps: &filters[phase_y], bit_depth };
+    // Without a filter, only the samples of the block itself are needed.
+    let range = |position: Position, phase: usize, length: usize| match phase {
+        0 => (position.range(length).0 + 3, length),
+        _ => (position.range(length).0, length + 7),
+    };
+    let (columns, rows) = (range(x, phase_x, width), range(y, phase_y, height));
+    let mut lines: [&[S]; LINES] = [&[]; LINES];
+    source.lines(rows.0, columns, fetched, &mut lines[..rows.1]);
+    match (phase_x, phase_y) {
+        (0, 0) => {
+            for (input, output) in lines[..height].iter().zip(output.chunks_mut(stride)) {
+                output[..width].copy_from_slice(input);
+            }
+        }
+        (0, _) => filter_y.apply::<false, S>(&lines, output, stride, (width, height)),
+        (_, 0) => filter_x.apply::<true, S>(&lines, output, stride, (width, height)),
+        _ => {
+            filter_x.apply::<true, S>(&lines, filtered, width, (width, rows.1));
+            for (line, filtered) in lines.iter_mut().zip(filtered.chunks_exact(width)) {
+                *line = filtered;
+            }
+            filter_y.apply::<false, S>(&lines, output, stride, (width, height));
+        }
+    }
+}
+
+/// Predicts a block from a frame of another size.
+fn predict_scaled<S: Sample>(
+    source: &Source,
+    motion: &Motion,
+    bit_depth: u8,
+    Buffers { fetched, filtered }: &mut Buffers<S>,
+    output: &mut [S],
     stride: usize,
 ) {
     let (width, height) = (motion.width, motion.height);
@@ -201,75 +282,45 @@ pub(crate) fn predict(
     let y = Position::new(motion.row, motion.mv.0, motion.shifts.1, motion.scale.y);
     let filters = &SUBPEL_FILTERS[usize::from(motion.filter)];
     let (columns, rows) = (x.range(width), y.range(height));
-    let (input, input_stride) = source.fetch(rows, columns, &mut buffers.fetched);
-    let max = (1 << bit_depth) - 1;
-    let round = |sum: i32| to_i16((sum + 64) >> 7).clamp(0, max) as u16;
     let phase = |position: i32| (position & 15) as usize;
-
-    if (x.step, y.step) != (16, 16) {
-        let filtered = &mut buffers.filtered[..rows.1 * width];
-        for (input, output) in input.chunks(input_stride).zip(filtered.chunks_exact_mut(width)) {
-            for (i, value) in output.iter_mut().enumerate() {
-                let position = x.offset() + i as i32 * x.step;
-                let samples = &input[(position >> 4) as usize..][..8];
-                let products = samples
-                    .iter()
-                    .zip(&filters[phase(position)])
-                    .map(|(&sample, &tap)| i32::from(sample) * i32::from(tap));
-                *value = round(products.sum());
-            }
+    let max = (1 << bit_depth) - 1;
+    let mut lines: [&[S]; MAX_LINES] = [&[]; MAX_LINES];
+    source.lines(rows.0, columns, fetched, &mut lines[..rows.1]);
+    for (input, output) in lines[..rows.1].iter().zip(filtered.chunks_exact_mut(width)) {
+        for (i, value) in output.iter_mut().enumerate() {
+            let position = x.offset() + i as i32 * x.step;
+            let samples = &input[(position >> 4) as usize..][..8];
+            let taps = &filters[phase(position)];
+            let products =
+                samples.iter().zip(taps).map(|(&a, &b)| i32::from(a.get()) * i32::from(b));
+            *value = S::new(round(products.sum(), max));
         }
-        for (i, output) in output.chunks_mut(stride).take(height).enumerate() {
-            let position = y.offset() + i as i32 * y.step;
-            let input = &filtered[(position >> 4) as usize * width..];
-            let taps = Taps::new(&filters[phase(position)]);
-            taps.filter(input, (width, width), output, stride, (width, 1), round);
-        }
-        return;
     }
-
-    let taps_x = Taps::new(&filters[phase(x.start)]);
-    let taps_y = Taps::new(&filters[phase(y.start)]);
-    let size = (width, height);
-    match (phase(x.start), phase(y.start)) {
-        (0, 0) => {
-            let input = input[3 * input_stride..].chunks(input_stride);
-            for (input, output) in input.zip(output.chunks_mut(stride)).take(height) {
-                output[..width].copy_from_slice(&input[3..3 + width]);
-            }
-        }
-        (0, _) => {
-            let distances = (input_stride, input_stride);
-            taps_y.filter(&input[3..], distances, output, stride, size, round);
-        }
-        (_, 0) => {
-            let input = &input[3 * input_stride..];
-            taps_x.filter(input, (1, input_stride), output, stride, size, round);
-        }
-        _ => {
-            // Shorter filters do not need all rows.
-            let skipped = taps_y.first;
-            let rows = height + taps_y.count - 1;
-            let filtered = &mut buffers.filtered[skipped * width..(skipped + rows) * width];
-            let input = &input[skipped * input_stride..];
-            taps_x.filter(input, (1, input_stride), filtered, width, (width, rows), round);
-            taps_y.filter(&buffers.filtered, (width, width), output, stride, size, round);
-        }
+    for (line, filtered) in lines.iter_mut().zip(filtered.chunks_exact(width)) {
+        *line = filtered;
+    }
+    for (i, output) in output.chunks_mut(stride).take(height).enumerate() {
+        let position = y.offset() + i as i32 * y.step;
+        let input = &lines[(position >> 4) as usize..];
+        let filter = Filter { taps: &filters[phase(position)], bit_depth };
+        filter.apply::<false, S>(input, output, stride, (width, 1));
     }
 }
 
-/// Limits a number to 16 bits. Vector instructions do this in one step, so it is a good start for
-/// other limits.
+/// Divides a sum of products by 128, and limits it to the values of samples.
 #[inline(always)]
-fn to_i16(value: i32) -> i16 {
-    value.clamp(-(1 << 15), (1 << 15) - 1) as i16
+fn round(sum: i32, max: i16) -> u16 {
+    // Vector instructions limit numbers to 16 bits in one step, so this is a good start.
+    let value = ((sum + 64) >> 7).clamp(-(1 << 15), (1 << 15) - 1) as i16;
+    value.clamp(0, max) as u16
 }
 
 /// Mixes a second prediction with the first one, half and half.
-pub(crate) fn mix(second: &[u16], output: &mut [u16], stride: usize, width: usize) {
+pub(crate) fn mix<S: Sample>(second: &[S], output: &mut [S], stride: usize, width: usize) {
     for (second, output) in second.chunks_exact(width).zip(output.chunks_mut(stride)) {
         for (output, &second) in output[..width].iter_mut().zip(second) {
-            *output = (*output + second + 1) >> 1;
+            // There is a vector instruction for exactly this.
+            *output = S::new((output.get() + second.get() + 1) >> 1);
         }
     }
 }
@@ -277,89 +328,130 @@ pub(crate) fn mix(second: &[u16], output: &mut [u16], stride: usize, width: usiz
 /// How many samples are filtered side by side.
 const LANES: usize = 8;
 
-/// The factors of a filter.
-struct Taps {
-    /// Copies of each factor. Reading them from memory with the samples lets the compiler use the
-    /// instructions for products of 16-bit numbers, which are much faster than those for 32 bits.
-    values: [[i16; LANES]; 8],
-    /// Which factors are not zero.
-    first: usize,
-    count: usize,
+/// A filter that computes a weighted sum of 8 samples for each output.
+struct Filter<'a> {
+    taps: &'a [i16; 8],
+    bit_depth: u8,
 }
 
-impl Taps {
-    #[inline]
-    fn new(taps: &[i16; 8]) -> Self {
-        let count = match taps {
-            [0, 0, 0, _, _, 0, 0, 0] => 2,
-            [0, 0, _, _, _, _, 0, 0] => 4,
-            [0, _, _, _, _, _, _, 0] => 6,
-            _ => 8,
-        };
-        Taps { values: taps.map(|tap| [tap; LANES]), first: 4 - count / 2, count }
-    }
-
-    /// Computes a weighted sum of 8 values for each output. The distances are those between the
-    /// 8 values, and between the rows of the input.
-    #[inline(always)]
-    fn filter(
+impl Filter<'_> {
+    /// Filters the lines horizontally (`ACROSS`), or vertically. The samples for an output start
+    /// at its own place in the lines, and go on to the right or downwards.
+    fn apply<const ACROSS: bool, S: Sample>(
         &self,
-        input: &[u16],
-        distances: (usize, usize),
-        output: &mut [u16],
+        lines: &[&[S]],
+        output: &mut [S],
         stride: usize,
-        size: (usize, usize),
-        round: impl Fn(i32) -> u16 + Copy,
+        (width, height): (usize, usize),
     ) {
-        match self.count {
-            2 => self.filter_with::<2>(input, distances, output, stride, size, round),
-            4 => self.filter_with::<4>(input, distances, output, stride, size, round),
-            6 => self.filter_with::<6>(input, distances, output, stride, size, round),
-            _ => self.filter_with::<8>(input, distances, output, stride, size, round),
+        match width {
+            4 => self.apply_width::<ACROSS, S, 4, 4>(lines, output, stride, height),
+            8 => self.apply_width::<ACROSS, S, 8, LANES>(lines, output, stride, height),
+            16 => self.apply_width::<ACROSS, S, 16, LANES>(lines, output, stride, height),
+            32 => self.apply_width::<ACROSS, S, 32, LANES>(lines, output, stride, height),
+            _ => self.apply_width::<ACROSS, S, 64, LANES>(lines, output, stride, height),
         }
     }
 
-    #[inline(never)]
-    fn filter_with<const N: usize>(
+    /// Filters `L` samples at a time of blocks with the width `W`. With both known, the compiler
+    /// uses vector instructions.
+    fn apply_width<const ACROSS: bool, S: Sample, const W: usize, const L: usize>(
         &self,
-        input: &[u16],
-        distances: (usize, usize),
-        output: &mut [u16],
+        lines: &[&[S]],
+        output: &mut [S],
         stride: usize,
-        size: (usize, usize),
-        round: impl Fn(i32) -> u16 + Copy,
+        height: usize,
     ) {
-        let input = &input[self.first * distances.0..];
-        let taps = self.values[self.first..].first_chunk::<N>().expect("there are 8 factors");
-        match size.0 {
-            4 => filter_blocks::<N, 4>(input, distances, taps, output, stride, size, round),
-            _ => filter_blocks::<N, LANES>(input, distances, taps, output, stride, size, round),
-        }
-    }
-}
-
-/// Filters `L` samples at a time, with `N` factors.
-#[inline(always)]
-fn filter_blocks<const N: usize, const L: usize>(
-    input: &[u16],
-    (distance, input_stride): (usize, usize),
-    taps: &[[i16; LANES]; N],
-    output: &mut [u16],
-    stride: usize,
-    (width, height): (usize, usize),
-    round: impl Fn(i32) -> u16,
-) {
-    for (y, output) in output.chunks_mut(stride).take(height).enumerate() {
-        let input = &input[y * input_stride..];
-        let parts: [&[u16]; N] = std::array::from_fn(|k| &input[k * distance..][..width]);
-        for (x, output) in output[..width].chunks_exact_mut(L).enumerate() {
-            let start = x * L;
-            let samples: [&[u16]; N] = std::array::from_fn(|k| &parts[k][start..start + L]);
-            for i in 0..L {
-                let products =
-                    (0..N).map(|k| i32::from(samples[k][i] as i16) * i32::from(taps[k][i]));
-                output[i] = round(products.sum());
+        match (S::IS_BYTE, self.taps) {
+            // The bilinear filter
+            (true, [0, 0, 0, a, b, 0, 0, 0]) => {
+                filter_bytes::<ACROSS, S, 2, W>(lines, 3, &[*a, *b], output, stride, height)
             }
+            (true, taps) => filter_bytes::<ACROSS, S, 8, W>(lines, 0, taps, output, stride, height),
+            _ => self.filter_deep::<ACROSS, S, W, L>(lines, output, stride, height),
+        }
+    }
+
+    /// Filters samples with more than 8 bits.
+    #[inline(never)]
+    fn filter_deep<const ACROSS: bool, S: Sample, const W: usize, const L: usize>(
+        &self,
+        lines: &[&[S]],
+        output: &mut [S],
+        stride: usize,
+        height: usize,
+    ) {
+        // Reading copies of the factors from memory with the samples lets the compiler use the
+        // instructions for products of 16-bit numbers, which are much faster than those for 32
+        // bits.
+        let taps = self.taps.map(|tap| [tap; L]);
+        let max = (1 << self.bit_depth) - 1;
+        for (y, output) in output.chunks_mut(stride).take(height).enumerate() {
+            let parts = parts::<ACROSS, S, 8, W>(&lines[y..], 0);
+            for (i, output) in output[..W].chunks_exact_mut(L).enumerate() {
+                for l in 0..L {
+                    let product = |k: usize| {
+                        i32::from(parts[k][i * L + l].get() as i16) * i32::from(taps[k][l])
+                    };
+                    output[l] = S::new(round((0..8).map(product).sum(), max));
+                }
+            }
+        }
+    }
+}
+
+/// The samples for each factor of a filter, for one line.
+#[inline(always)]
+fn parts<'a, const ACROSS: bool, S: Sample, const N: usize, const W: usize>(
+    lines: &[&'a [S]],
+    first: usize,
+) -> [&'a [S; W]; N] {
+    std::array::from_fn(|k| {
+        let (line, start) = if ACROSS { (0, first + k) } else { (first + k, 0) };
+        lines[line][start..].first_chunk().expect("there are enough samples")
+    })
+}
+
+/// Filters samples with 8 bits, with `N` factors from the one with the number `first` on. This
+/// needs no numbers with more than 16 bits, although the sums do not fit into signed ones.
+#[inline(never)]
+fn filter_bytes<const ACROSS: bool, S: Sample, const N: usize, const W: usize>(
+    lines: &[&[S]],
+    first: usize,
+    taps: &[i16; N],
+    output: &mut [S],
+    stride: usize,
+    height: usize,
+) {
+    // This keeps the sums positive. The negative factors of a filter add up to -64 at most, and
+    // the positive ones to 192, so there is no overflow.
+    const OFFSET: u16 = 128;
+    let taps = taps.map(|tap| tap as u16);
+    for (y, output) in output.chunks_mut(stride).take(height).enumerate() {
+        let parts = parts::<ACROSS, S, N, W>(&lines[y..], first);
+        let mut results = [S::default(); W];
+        for x in 0..W {
+            let mut sum = (OFFSET << 7) + 64;
+            for k in 0..N {
+                sum = sum.wrapping_add(parts[k][x].get().wrapping_mul(taps[k]));
+            }
+            results[x] = S::new(((sum >> 7).saturating_sub(OFFSET) as i16).min(255) as u16);
+        }
+        output[..W].copy_from_slice(&results);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_fit_into_16_bits() {
+        for taps in SUBPEL_FILTERS.iter().flatten() {
+            let sum = |sign: i32| taps.iter().map(|&tap| (sign * i32::from(tap)).max(0)).sum();
+            let (positive, negative): (i32, i32) = (sum(1), sum(-1));
+            assert!(positive * 255 + 64 + (128 << 7) < 1 << 16);
+            assert!(negative * 255 <= 128 << 7);
         }
     }
 }

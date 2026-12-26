@@ -6,15 +6,17 @@
 
 mod painter;
 
-use super::filter::LoopFilter;
+use super::filter::{Edges, LoopFilter};
 use super::grid::Grid;
 use super::header::FrameHeader;
 use super::picture::{Picture, BAND_OFFSET};
-use super::pool::{lock, wait, FrameBlocks, Pool, Queue};
+use super::pool::{lock, wait, Pool, Queue};
 use super::predict::inter::Scale;
+use super::sample::Sample;
 use super::tile::{Plan, SUPERBLOCK};
 use super::transform::Coefficients;
 use painter::Painter;
+pub(crate) use painter::Predictions;
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -23,15 +25,14 @@ use std::sync::{Arc, Condvar, Mutex};
 const REACH: usize = 2;
 
 /// A frame whose samples are being made.
-pub(crate) struct Drawing {
+pub(crate) struct Drawing<S> {
     pub header: FrameHeader,
     /// The reference frames by their numbers. The first is not used.
     pub references: [Option<Arc<Picture>>; 4],
     pub scales: [Scale; 4],
-    pub blocks: Arc<FrameBlocks>,
     filter: LoopFilter,
     /// What each row of superblocks leaves behind for the next one.
-    handovers: Vec<Handover>,
+    handovers: Vec<Handover<S>>,
     picture: Arc<Picture>,
     queue: Arc<Queue>,
 }
@@ -39,34 +40,37 @@ pub(crate) struct Drawing {
 /// Memory that a thread uses again for each row.
 #[derive(Default)]
 pub(crate) struct Scratch {
-    /// The samples of the row, and some lines above.
-    planes: Vec<Grid<u16>>,
-    predictions: painter::Predictions,
+    /// What the loop filter needs to know about the blocks of the row.
+    edges: Grid<Edges>,
+    /// For samples with 8 bits
+    bytes: Predictions<u8>,
+    /// For samples with more bits
+    words: Predictions<u16>,
     coefficients: Coefficients,
 }
 
 /// What a row of superblocks leaves behind for the next one.
 #[derive(Default)]
-struct Handover {
-    state: Mutex<HandoverState>,
+struct Handover<S> {
+    state: Mutex<HandoverState<S>>,
     changed: Condvar,
 }
 
 #[derive(Default)]
-struct HandoverState {
+struct HandoverState<S> {
     /// The last line of each plane before the loop filter.
-    line: Lines,
+    line: Lines<S>,
     /// The last lines of each plane, with all edges smoothed except for the one below.
-    tail: Lines,
+    tail: Lines<S>,
     has_failed: bool,
 }
 
 /// Lines of all planes that are there from the left up to some column.
 #[derive(Default)]
-struct Lines {
+struct Lines<S> {
     /// How much is there, in units of 8 luma samples.
     ready: usize,
-    planes: Vec<Grid<u16>>,
+    planes: Vec<Grid<S>>,
 }
 
 /// Which lines rows hand over.
@@ -85,7 +89,7 @@ impl Part {
         }
     }
 
-    fn of(self, state: &mut HandoverState) -> &mut Lines {
+    fn of<S>(self, state: &mut HandoverState<S>) -> &mut Lines<S> {
         match self {
             Part::Line => &mut state.line,
             Part::Tail => &mut state.tail,
@@ -94,9 +98,9 @@ impl Part {
 }
 
 /// Lets the others know if a thread panics, so that they do not wait forever.
-struct FailureGuard<'a>(&'a Drawing, usize);
+struct FailureGuard<'a, S>(&'a Drawing<S>, usize);
 
-impl Drop for FailureGuard<'_> {
+impl<S> Drop for FailureGuard<'_, S> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let handover = &self.0.handovers[self.1];
@@ -107,12 +111,11 @@ impl Drop for FailureGuard<'_> {
     }
 }
 
-impl Drawing {
+impl<S: Sample> Drawing<S> {
     pub fn new(
         header: FrameHeader,
         references: [Option<Arc<Picture>>; 4],
         scales: [Scale; 4],
-        blocks: Arc<FrameBlocks>,
         picture: Arc<Picture>,
         queue: &Arc<Queue>,
     ) -> Self {
@@ -122,7 +125,6 @@ impl Drawing {
             header,
             references,
             scales,
-            blocks,
             picture,
             queue: queue.clone(),
         }
@@ -152,68 +154,53 @@ impl Drawing {
 
     fn draw_row(&self, row: usize, plans: &[Plan], scratch: &mut Scratch) {
         let _guard = FailureGuard(self, row);
-        let Scratch { planes, predictions, coefficients } = scratch;
-        self.make_room(row, planes);
-        let mut painter = Painter::new(self, row, planes, predictions, coefficients);
+        let width = self.header.size.columns;
+        if scratch.edges.columns().len() != width {
+            scratch.edges = Grid::new(0..SUPERBLOCK, 0..width, Edges::default());
+        }
+        scratch.edges.move_to(row * SUPERBLOCK, 0);
+        let mut planes = self.make_room(row);
+        let mut painter = Painter::new(self, row, &mut planes, scratch);
         plans.iter().for_each(|plan| painter.draw(plan));
 
-        let width = self.header.size.columns;
         let mut known = 0;
         let mut finished = 0;
         for column in (0..width).step_by(SUPERBLOCK) {
             let end = (column + SUPERBLOCK).min(width);
             if row > 0 && known < end {
-                known = self.take(Part::Tail, row, planes, known, end);
+                known = self.take(Part::Tail, row, &mut planes, known, end);
             }
             if self.filter.is_used() {
                 let place = (row * SUPERBLOCK, column);
-                self.filter.filter_superblock(&self.header, &self.blocks.grid, planes, place);
+                self.filter.filter_superblock(&self.header, &scratch.edges, &mut planes, place);
             }
             let ready = if end == width { width } else { end - REACH };
-            self.hand_over(Part::Tail, row, planes, finished..ready);
+            self.hand_over(Part::Tail, row, &planes, finished..ready);
             finished = ready;
         }
-        self.picture.finish_band(row, self.copy_band(row, planes));
+        self.picture.finish_band(row, planes);
     }
 
-    /// Copies the finished lines of a row.
-    fn copy_band(&self, row: usize, planes: &[Grid<u16>]) -> Vec<Grid<u16>> {
-        let copy = |(plane, samples): (usize, &Grid<u16>)| {
-            let (shift_x, shift_y) = self.shifts(plane);
-            let rows = self.picture.band_rows(row, shift_y);
-            let columns = 0..self.picture.band_width(shift_x);
-            let mut band = self.picture.band_buffer(rows.clone(), columns.clone());
-            for row in rows {
-                let samples = samples.row(row, columns.clone());
-                band.row_mut(row, columns.clone()).copy_from_slice(samples);
-            }
-            band
-        };
-        planes.iter().enumerate().map(copy).collect()
-    }
-
-    /// Prepares the planes for a row.
-    fn make_room(&self, row: usize, planes: &mut Vec<Grid<u16>>) {
-        for plane in 0..3 {
+    /// Gives memory for the samples of a row and some lines above. Later it becomes a band of the
+    /// picture.
+    fn make_room(&self, row: usize) -> Vec<Grid<S>> {
+        let plane = |plane: usize| {
             let (shift_x, shift_y) = self.shifts(plane);
             let above = Part::Tail.count(shift_y);
             let height = above + ((SUPERBLOCK * 8) >> shift_y);
             // Blocks can reach behind the edge of the frame.
             let width = (self.header.size.columns.next_multiple_of(SUPERBLOCK) * 8) >> shift_x;
-            let is_right = planes.get(plane).is_some_and(|grid| {
-                grid.stride() == width && grid.data().len() == height * grid.stride()
-            });
-            if !is_right {
-                planes.truncate(plane);
-                planes.push(Grid::new(0..height, 0..width, 0));
-            }
-            planes[plane].move_to(Self::first_line(row, shift_y), above);
-        }
+            let mut samples =
+                Grid::from_data(0..height, 0..width, self.queue.buffer(height * width));
+            samples.move_to(Self::first_line(row, shift_y), above);
+            samples
+        };
+        (0..3).map(plane).collect()
     }
 
     /// Keeps lines from the end of a row for the one below. The columns are in units of 8 luma
     /// samples.
-    fn hand_over(&self, part: Part, row: usize, planes: &[Grid<u16>], columns: Range<usize>) {
+    fn hand_over(&self, part: Part, row: usize, planes: &[Grid<S>], columns: Range<usize>) {
         if row + 1 == self.handovers.len() {
             return;
         }
@@ -226,7 +213,7 @@ impl Drawing {
             let rows = end - part.count(shift_y)..end;
             if lines.planes.len() == plane {
                 let width = 0..self.picture.band_width(shift_x);
-                lines.planes.push(Grid::new(rows.clone(), width, 0));
+                lines.planes.push(Grid::new(rows.clone(), width, S::default()));
             }
             let columns = plane_columns(columns.clone(), shift_x);
             for row in rows {
@@ -245,7 +232,7 @@ impl Drawing {
         &self,
         part: Part,
         row: usize,
-        planes: &mut [Grid<u16>],
+        planes: &mut [Grid<S>],
         known: usize,
         end: usize,
     ) -> usize {

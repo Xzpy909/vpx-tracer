@@ -3,6 +3,7 @@
 use super::block::BlockInfo;
 use super::draw::Scratch;
 use super::grid::Grid;
+use super::sample::Sample;
 use super::tile::Plan;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -25,13 +26,17 @@ pub(crate) struct Queue {
     /// Memory for threads that help out.
     spare: Mutex<Vec<Scratch>>,
     /// Memory of pictures that nobody uses any longer.
-    buffers: Mutex<VecDeque<Vec<u16>>>,
+    pub bytes: Buffers<u8>,
+    pub words: Buffers<u16>,
     /// The same for what is known about the blocks of frames.
     frames: Mutex<Vec<Grid<BlockInfo>>>,
     plans: Mutex<Vec<Plan>>,
     /// The number of threads, together with the one that adds the tasks.
     threads: usize,
 }
+
+/// Memory for samples
+pub(crate) type Buffers<S> = Mutex<VecDeque<Vec<S>>>;
 
 struct State {
     tasks: VecDeque<Task>,
@@ -61,7 +66,8 @@ impl Pool {
                 state: Mutex::new(state),
                 changed: Condvar::new(),
                 spare: Mutex::default(),
-                buffers: Mutex::default(),
+                bytes: Mutex::default(),
+                words: Mutex::default(),
                 frames: Mutex::default(),
                 plans: Mutex::default(),
                 threads: threads.max(1),
@@ -136,17 +142,17 @@ impl Queue {
 
     /// Gives memory for samples, which can still have old ones. New memory from the system is
     /// slower, because it has to be cleared.
-    pub fn buffer(&self, length: usize) -> Vec<u16> {
-        let mut buffers = lock(&self.buffers);
-        let found = buffers.iter().position(|buffer| buffer.len() == length);
-        let buffer = found.and_then(|index| buffers.swap_remove_back(index));
+    pub fn buffer<S: Sample>(&self, length: usize) -> Vec<S> {
+        let mut buffers = lock(S::buffers(self));
+        let found = buffers.iter().rposition(|buffer| buffer.len() == length);
+        let buffer = found.and_then(|index| buffers.remove(index));
         drop(buffers);
-        buffer.unwrap_or_else(|| vec![0; length])
+        buffer.unwrap_or_else(|| vec![S::default(); length])
     }
 
     /// Keeps memory for later, but not more than `limit` buffers.
-    pub fn keep(&self, unused: impl Iterator<Item = Vec<u16>>, limit: usize) {
-        let mut buffers = lock(&self.buffers);
+    pub fn keep<S: Sample>(&self, unused: impl Iterator<Item = Vec<S>>, limit: usize) {
+        let mut buffers = lock(S::buffers(self));
         buffers.extend(unused);
         let excess = buffers.len().saturating_sub(limit);
         buffers.drain(..excess);

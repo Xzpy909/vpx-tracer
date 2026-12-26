@@ -27,15 +27,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let packets = StreamReader::new(&data)?;
     let mut decode = decoder(packets.codec(), threads)?;
     let mut count = 0;
-    // A few frames wait here, so that several threads have enough to do.
+    // A few frames wait here, so that several threads have enough to do. With one thread, it is better
+    // to use the samples while they are still in the cache.
+    let delay = if threads == Some(1) { 0 } else { 8 };
     let mut waiting = VecDeque::new();
     let mut finish = |frame: Frame| match &mut output {
         Some(output) => write_frame(output, &frame),
         None => {
             // This waits for the samples.
-            frame.planes().for_each(|plane| {
-                plane.rows().last();
-            });
+            for plane in frame.planes() {
+                let last = plane.height() - 1;
+                if plane.row_8(last).is_none() {
+                    plane.row(last);
+                }
+            }
             Ok(())
         }
     };
@@ -45,12 +50,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             count += 1;
             waiting.push_back(frame);
         }
-        if waiting.len() > 8 {
+        if waiting.len() > delay {
             waiting.pop_front().map_or(Ok(()), &mut finish)?;
         }
     }
     waiting.into_iter().try_for_each(finish)?;
-    eprintln!("{count} frames in {:.2} seconds", start.elapsed().as_secs_f64());
+    eprintln!("{count} frames in {:.3} seconds", start.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -78,8 +83,16 @@ fn write_frame(output: &mut impl Write, frame: &Frame) -> std::io::Result<()> {
     let size = if frame.bit_depth() == 8 { 1 } else { 2 };
     let mut bytes = Vec::new();
     for plane in frame.planes() {
-        for row in plane.rows() {
-            bytes.extend(row.iter().flat_map(|sample| sample.to_le_bytes().into_iter().take(size)));
+        for y in 0..plane.height() {
+            match plane.row_8(y) {
+                Some(row) => bytes.extend_from_slice(row),
+                None => {
+                    let samples = plane.row(y).iter();
+                    bytes.extend(
+                        samples.flat_map(|sample| sample.to_le_bytes().into_iter().take(size)),
+                    );
+                }
+            }
         }
     }
     output.write_all(&bytes)

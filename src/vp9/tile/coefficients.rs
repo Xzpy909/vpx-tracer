@@ -67,9 +67,24 @@ fn order(size: TxSize, kind: TxType) -> &'static [Place] {
     }
 }
 
-/// How many coefficients each band has.
-const BANDS_4X4: [u16; 6] = [1, 2, 3, 4, 3, 3];
-const BANDS: [u16; 6] = [1, 2, 3, 4, 11, 1024];
+/// The bands of the coefficients in 4x4 transforms
+const BANDS_4X4: [u8; 22] = bands([1, 2, 3, 4, 3, 9]);
+/// The bands of the first coefficients in other transforms. All later ones are in the last band.
+const BANDS: [u8; 22] = bands([1, 2, 3, 4, 11, 1]);
+
+const fn bands(lengths: [usize; 6]) -> [u8; 22] {
+    let mut bands = [0; 22];
+    let (mut i, mut band, mut end) = (0, 0, lengths[0]);
+    while i < 22 {
+        if i == end {
+            band += 1;
+            end += lengths[band];
+        }
+        bands[i] = band as u8;
+        i += 1;
+    }
+    bands
+}
 
 /// The probabilities for the sizes of larger coefficients, by the one that a coefficient is one.
 static LARGER: [[u8; 8]; 256] = {
@@ -88,6 +103,10 @@ static LARGER: [[u8; 8]; 256] = {
     }
     table
 };
+
+/// For each position in a transform, roughly the logarithm of the coefficient. This can have old
+/// values where nothing was read yet.
+pub(super) type Sizes = [u8; 1024];
 
 /// What is the same for all transforms of a kind in a plane.
 #[derive(Clone, Copy)]
@@ -114,10 +133,11 @@ pub(super) struct Found {
 /// Reads the coefficients of a transform, and adds them to a list. `context` is how many of the
 /// blocks above and to the left have any.
 pub(super) fn read(
-    r: &mut BoolReader,
+    reader: &mut BoolReader,
     settings: &Settings,
     counts: &mut CoefficientCounts,
     mut context: usize,
+    sizes: &mut Sizes,
     output: &mut Vec<Coefficient>,
 ) -> Found {
     let &Settings { size, kind, bit_depth, probabilities, steps } = settings;
@@ -125,13 +145,11 @@ pub(super) fn read(
     let bands = if size == TxSize::T4x4 { &BANDS_4X4 } else { &BANDS };
     let shift = u32::from(size == TxSize::T32x32);
     let start = output.len();
-    // For each position, roughly the logarithm of the coefficient
-    let mut sizes = [0u8; 1024];
+    // The compiler can keep a copy in registers.
+    let mut r = reader.clone();
     let mut step = steps[0];
     let mut positions = 0;
     let mut can_end = true;
-    let mut band = 0;
-    let mut left_in_band = bands[0];
     let mut index = 0;
     while index < order.len() {
         let [position, a, b] = order[index];
@@ -139,6 +157,7 @@ pub(super) fn read(
             let sum = sizes[usize::from(a & 1023)] + sizes[usize::from(b & 1023)];
             context = usize::from((1 + sum) >> 1);
         }
+        let band = usize::from(bands[index.min(bands.len() - 1)]);
         let probabilities = &probabilities[band][context];
         let counts = &mut counts[band][context];
         if can_end {
@@ -149,16 +168,11 @@ pub(super) fn read(
             }
         }
         index += 1;
-        left_in_band -= 1;
-        if left_in_band == 0 && band < 5 {
-            band += 1;
-            left_in_band = bands[band];
-        }
         can_end = r.read(probabilities[1]);
         if can_end {
             let (value, size) = if r.read(probabilities[2]) {
                 counts[4] += 1;
-                read_larger(r, &LARGER[usize::from(probabilities[2])], bit_depth)
+                read_larger(&mut r, &LARGER[usize::from(probabilities[2])], bit_depth)
             } else {
                 counts[3] += 1;
                 (1, 1)
@@ -171,9 +185,11 @@ pub(super) fn read(
             output.push(Coefficient::new(usize::from(position), value));
         } else {
             counts[2] += 1;
+            sizes[usize::from(position & 1023)] = 0;
         }
         step = steps[1];
     }
+    *reader = r;
     let log2 = size.log2();
     Found {
         count: (output.len() - start) as u16,

@@ -80,6 +80,25 @@ fn frames_outlive_the_decoder() {
     assert_eq!(checksum(&frames), expected);
 }
 
+/// The two ways to look at rows give the same samples, whichever comes first.
+#[test]
+fn rows_of_bytes() {
+    let frames = decode(video("odd-size")).unwrap();
+    for (i, frame) in frames.iter().enumerate() {
+        for plane in frame.planes() {
+            for y in 0..plane.height() {
+                let words = (i % 2 == 0).then(|| plane.row(y));
+                let bytes = plane.row_8(y).expect("the video has 8 bits");
+                assert_eq!(bytes.len(), plane.width());
+                let words = words.unwrap_or_else(|| plane.row(y));
+                assert!(bytes.iter().map(|&byte| u16::from(byte)).eq(words.iter().copied()));
+            }
+        }
+    }
+    let frames = decode(video("420-12bit")).unwrap();
+    assert!(frames[0].planes().all(|plane| plane.row_8(0).is_none()));
+}
+
 #[test]
 fn frame_properties() {
     let frame = &decode(video("odd-size")).unwrap()[0];

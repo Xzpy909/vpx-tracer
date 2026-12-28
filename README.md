@@ -125,3 +125,7 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option. The values of the constant tables in
 `src/vp8/tables.rs` are taken from libvpx, and those in `src/vp9/tables` are the ones of the VP9
 specification, which libvpx has too. Its notice is in [LICENSE-LIBVPX](LICENSE-LIBVPX).
+
+If you pass on vpx-tracer or a program that contains it, please give credit: keep the copyright line and
+the text of the license that you chose, and the notice of libvpx. With the Apache License,
+[NOTICE](NOTICE) belongs to it too.

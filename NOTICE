@@ -1,0 +1,9 @@
+vpx-tracer
+Copyright 2026 xzpy
+https://github.com/Xzpy909/vpx-tracer
+
+The values of the tables in src/vp8/tables.rs are taken from libvpx,
+Copyright (c) 2010, The WebM Project authors. LICENSE-LIBVPX has its license.
+
+The tables in src/vp9/tables are taken from the VP9 Bitstream & Decoding
+Process Specification, Copyright 2016 Google, Inc. libvpx has the same ones.
